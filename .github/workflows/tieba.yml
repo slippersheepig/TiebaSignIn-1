@@ -2,36 +2,111 @@ name: Daily Tieba Sign-In
 
 on:
   workflow_dispatch:
+  repository_dispatch:
+    types: [tieba-signin]
   schedule:
-    - cron: '30 22 * * *'  # UTC 22:30 = 北京时间次日 06:30
+    # 主定时窗口：UTC 22:17 = 北京时间 06:17（避开 :00/:30 整点与半点全局拥堵洪峰）
+    - cron: '17 22 * * *'
+    # 低峰兜底窗口：UTC 03:23 = 北京时间 11:23（欧美非工作时段队列低谷，防止高峰期排单超时被平台丢弃）
+    - cron: '23 3 * * *'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   signin:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: write
 
     steps:
+      - name: Check if already signed in today
+        id: check_today
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          CURRENT_RUN_ID: ${{ github.run_id }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import urllib.request
+          from datetime import datetime, timedelta, timezone
+
+          bj_tz = timezone(timedelta(hours=8))
+          today_bj = datetime.now(bj_tz).strftime("%Y-%m-%d")
+          repo = os.environ["REPO"]
+          current_id = os.environ["CURRENT_RUN_ID"]
+          token = os.environ["GH_TOKEN"]
+
+          url = f"https://api.github.com/repos/{repo}/actions/workflows/tieba.yml/runs?status=success&per_page=20"
+          req = urllib.request.Request(
+              url,
+              headers={
+                  "Authorization": f"Bearer {token}",
+                  "Accept": "application/vnd.github+json",
+                  "User-Agent": "tieba-signin-workflow",
+              },
+          )
+
+          skip = False
+          matched_run_number = None
+          try:
+              with urllib.request.urlopen(req, timeout=10) as resp:
+                  data = json.loads(resp.read().decode("utf-8"))
+              for run in data.get("workflow_runs", []):
+                  if str(run.get("id")) == current_id:
+                      continue
+                  completed = run.get("updated_at") or run.get("run_started_at") or run.get("created_at") or ""
+                  if not completed:
+                      continue
+                  dt_bj = datetime.fromisoformat(completed.replace("Z", "+00:00")).astimezone(bj_tz)
+                  if dt_bj.strftime("%Y-%m-%d") == today_bj:
+                      skip = True
+                      matched_run_number = run.get("run_number")
+                      break
+          except Exception as exc:
+              print(f"[WARN] 查询当日运行记录失败，继续执行签到：{exc}")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"skip={'true' if skip else 'false'}\n")
+
+          if skip:
+              msg = f"今日 ({today_bj} UTC+8) 已有成功记录 (Run #{matched_run_number})，自动跳过本次重复定时任务。"
+              print(msg)
+              summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "")
+              if summary_path:
+                  with open(summary_path, "a", encoding="utf-8") as fp:
+                      fp.write(f"### 贴吧每日签到汇总\n\n> {msg}\n")
+          PY
+
       - name: Checkout code
+        if: steps.check_today.outputs.skip != 'true'
         uses: actions/checkout@v6
 
       - name: Set up Python
+        if: steps.check_today.outputs.skip != 'true'
         uses: actions/setup-python@v6
         with:
           python-version: '3.11'
+          cache: 'pip'
 
       - name: Install dependencies
-        run: pip install requests
+        if: steps.check_today.outputs.skip != 'true'
+        run: pip install -r requirements.txt
 
       - name: Run sign-in
+        if: steps.check_today.outputs.skip != 'true'
         env:
           BDUSS: ${{ secrets.BDUSS }}
           STOKEN: ${{ secrets.STOKEN }}
           WECHAT_WEBHOOK_KEY: ${{ secrets.WECHAT_WEBHOOK_KEY }}
         run: python run.py
 
-  workflow-keepalive:
-    if: github.event_name == 'schedule'
-    runs-on: ubuntu-latest
-    permissions:
-      actions: write
-    steps:
-      - uses: liskin/gh-workflow-keepalive@v1
+      - name: Keep scheduled workflow active
+        if: always() && github.event_name == 'schedule'
+        uses: liskin/gh-workflow-keepalive@v1
